@@ -1,10 +1,12 @@
 {
   "servers": {
-    "my-dynatrace-mcp-server": {
+    "dynatrace-mcp": {
       "command": "node",
+      "args": ["${workspaceFolder}/dist/index.js"],
       "cwd": "${workspaceFolder}",
-      "args": ["--watch", "${workspaceFolder}/dist/index.js"],
-      "envFile": "${workspaceFolder}/.env"
+      "env": {
+        "DT_ENVIRONMENT": "https://udx43927.dev.apps.dynatracelabs.com"
+      }
     }
   }
 }

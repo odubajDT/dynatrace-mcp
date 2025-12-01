@@ -64,6 +64,7 @@ Once you are done, we recommend looking into [example prompts](#-example-prompts
 - List and get [problem](https://www.dynatrace.com/hub/detail/problems/) details from your services (for example Kubernetes)
 - List and get security problems / [vulnerability](https://www.dynatrace.com/hub/detail/vulnerabilities/) details
 - Execute DQL (Dynatrace Query Language) and retrieve logs, events, spans and metrics
+- Monitor [OpenTelemetry Collectors](https://opentelemetry.io/docs/collector/) - discover collectors, analyze throughput and health, detect data loss/export failures, and identify restarts
 - Send Slack messages (via Slack Connector)
 - Set up notification Workflow (via Dynatrace [AutomationEngine](https://docs.dynatrace.com/docs/discover-dynatrace/platform/automationengine))
 - Get more information about a monitored entity
@@ -383,6 +384,18 @@ Depending on the features you are using, the following scopes are needed:
 ## ✨ Example prompts ✨
 
 You can start with something as simple as "Is my component monitored by Dynatrace?", and follow up with more sophisticated [examples](examples/).
+
+### OpenTelemetry Collector Monitoring
+
+- "Show me all my OpenTelemetry Collectors"
+- "How are my collectors doing?" (comprehensive health summary)
+- "Show me throughput for all collectors"
+- "Are any collectors dropping data?"
+- "Which collectors have restarted in the last 24 hours?"
+- "Show export failures for my collectors"
+- "Check the health of collector otel-gateway-prod-1"
+
+For more OTel Collector examples, see [OTel Collector monitoring prompts](docs/otel-collector-example-prompts.md).
 
 ## Troubleshooting
 

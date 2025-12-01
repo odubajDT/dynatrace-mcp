@@ -38,6 +38,14 @@ import { resetGrailBudgetTracker, getGrailBudgetTracker } from './utils/grail-bu
 import { handleClientRequestError } from './utils/dynatrace-connection-utils';
 import { configureProxyFromEnvironment } from './utils/proxy-config';
 import { listExceptions } from './capabilities/list-exceptions';
+import {
+  listCollectors,
+  listCollectorDroppedData,
+  checkCollectorRestarts,
+  getCollectorThroughput,
+  getCollectorExportFailures,
+  getCollectorHealthSummary,
+} from './capabilities/list-collectors';
 
 const DT_MCP_AUTH_CODE_FLOW_OAUTH_CLIENT_ID = 'dt0s12.local-dt-mcp-server';
 
@@ -1293,6 +1301,373 @@ You can now execute new Grail queries (DQL, etc.) again. If this happens more of
       } catch (error: any) {
         return `Error executing Davis Analyzer: ${error.message}`;
       }
+    },
+  );
+
+  tool(
+    'list_collectors',
+    'List all OpenTelemetry Collectors that are sending self-monitoring metrics to Dynatrace. Shows collector instance IDs, names, and current uptime. Use this to discover what collectors are deployed and active.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('1h')
+        .describe(
+          'Timeframe to look for active collectors (e.g., "1h", "24h", "7d"). Default: "1h". Shorter timeframes = lower cost.',
+        ),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await listCollectors(dtClient, timeframe);
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `No OpenTelemetry Collectors found in the last ${timeframe}. 
+
+Possible reasons:
+1. No collectors are deployed
+2. Collectors don't have self-monitoring enabled (set service.telemetry.metrics.level: detailed)
+3. Collectors are not exporting metrics to this Dynatrace environment
+4. Collectors were deployed less than ${timeframe} ago (try a shorter timeframe)`;
+      }
+
+      let resp = `Found ${result.records.length} OpenTelemetry Collector(s) in the last ${timeframe}:\n\n`;
+
+      result.records.forEach((collector: any) => {
+        const uptimeSeconds = collector['uptime_seconds'] ? Number(collector['uptime_seconds']).toFixed(2) : 'unknown';
+        const instanceId = collector['service.instance.id'] || 'unknown';
+        const serviceName = collector['service.name'] || 'unnamed';
+
+        resp += `📊 **${instanceId}**\n`;
+        resp += `   Service: ${serviceName}\n`;
+        resp += `   Uptime: ${uptimeSeconds} seconds\n\n`;
+      });
+
+      resp += '\n**Next Steps:**\n';
+      resp += '1. Check for dropped data: "Show me dropped data for these collectors"\n';
+      resp += '2. Look for restarts: "Have any collectors restarted recently?"\n';
+      resp +=
+        '3. Get detailed metrics: "Execute DQL: fetch metrics | filter metric.key contains \'otelcol_\' | limit 100"\n';
+
+      return resp;
+    },
+  );
+
+  tool(
+    'list_collector_dropped_data',
+    'Show dropped spans, metrics, and logs per OpenTelemetry Collector. Helps identify data loss issues in telemetry pipelines. High dropped counts indicate collector overload, misconfiguration, or backend issues.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('1h')
+        .describe(
+          'Timeframe to analyze (e.g., "1h", "24h", "7d"). Default: "1h". Longer timeframes may increase cost.',
+        ),
+      collectorInstanceId: z
+        .string()
+        .optional()
+        .describe(
+          'Optional filter for a specific collector instance ID (use list_collectors to get IDs). Reduces query cost.',
+        ),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe, collectorInstanceId }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await listCollectorDroppedData(dtClient, timeframe, collectorInstanceId);
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `✅ No dropped data found for the last ${timeframe}. ${collectorInstanceId ? `(Collector: ${collectorInstanceId})` : '(All collectors)'}
+
+This is good news! Your collectors are successfully processing and forwarding all telemetry data.`;
+      }
+
+      const filterInfo = collectorInstanceId ? ` (filtered to: ${collectorInstanceId})` : ' (all collectors)';
+      let resp = `⚠️ Found ${result.records.length} instance(s) of dropped data in the last ${timeframe}${filterInfo}:\n\n`;
+
+      result.records.forEach((item: any) => {
+        const instanceId = item['service.instance.id'] || 'unknown';
+        const droppedSpans = item['dropped_spans_total'] ? Number(item['dropped_spans_total']).toLocaleString() : '0';
+        const droppedMetrics = item['dropped_metrics_total']
+          ? Number(item['dropped_metrics_total']).toLocaleString()
+          : '0';
+        const droppedLogs = item['dropped_logs_total'] ? Number(item['dropped_logs_total']).toLocaleString() : '0';
+        const totalDropped = item['total_dropped'] ? Number(item['total_dropped']).toLocaleString() : '0';
+
+        resp += `📉 **${instanceId}**\n`;
+        resp += `   Dropped Spans: ${droppedSpans}\n`;
+        resp += `   Dropped Metrics: ${droppedMetrics}\n`;
+        resp += `   Dropped Logs: ${droppedLogs}\n`;
+        resp += `   Total Dropped: ${totalDropped}\n\n`;
+      });
+
+      resp += '\n**Troubleshooting Steps:**\n';
+      resp += '1. Check collector configuration:\n';
+      resp += '   - Memory limits (increase if OOM errors occur)\n';
+      resp += '   - Exporter queue sizes and timeout settings\n';
+      resp += '   - Processor batch sizes\n';
+      resp += '2. Investigate backend connectivity issues\n';
+      resp += '3. Review collector logs for detailed error messages\n';
+      resp += '4. Check for recent restarts: "Have these collectors restarted recently?"\n';
+      resp += `5. Analyze trends: Use "execute_dql" with larger timeframes to see if drops are increasing\n`;
+
+      return resp;
+    },
+  );
+
+  tool(
+    'check_collector_restarts',
+    'Detect OpenTelemetry Collector restarts by analyzing uptime counter resets. Frequent restarts indicate instability, crashes, or deliberate rollouts. Use this to correlate restarts with data loss or performance issues.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('24h')
+        .describe(
+          'Timeframe to analyze (e.g., "1h", "24h", "7d"). Default: "24h". Longer timeframes help identify restart patterns.',
+        ),
+      collectorInstanceId: z
+        .string()
+        .optional()
+        .describe('Optional filter for a specific collector instance ID. Use list_collectors to get valid IDs.'),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe, collectorInstanceId }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await checkCollectorRestarts(dtClient, timeframe, collectorInstanceId);
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `✅ No collector restarts detected in the last ${timeframe}. ${collectorInstanceId ? `(Collector: ${collectorInstanceId})` : '(All collectors)'}
+
+Your collectors have been stable with no unexpected restarts.`;
+      }
+
+      const filterInfo = collectorInstanceId ? ` (filtered to: ${collectorInstanceId})` : ' (all collectors)';
+      let resp = `🔄 Found ${result.records.length} collector(s) with restarts in the last ${timeframe}${filterInfo}:\n\n`;
+
+      result.records.forEach((item: any) => {
+        const instanceId = item['service.instance.id'] || 'unknown';
+        const serviceName = item['service.name'] || 'unnamed';
+        const restartCount = item['restarts'] ? Number(item['restarts']) : 0;
+
+        resp += `🔄 **${instanceId}**\n`;
+        resp += `   Service: ${serviceName}\n`;
+        resp += `   Restarts: ${restartCount}\n\n`;
+      });
+
+      resp += '\n**Analysis Steps:**\n';
+      resp += '1. Correlate with data loss: "Show dropped data for these collectors during this time"\n';
+      resp += '2. Review collector logs around restart times for crash/error messages\n';
+      resp += '3. Check if restarts coincide with:\n';
+      resp += '   - Deployment/rollout events\n';
+      resp += '   - High memory/CPU usage (OOMKilled)\n';
+      resp += '   - Backend connectivity issues\n';
+      resp += '4. If multiple restarts: Consider increasing resource limits or investigating config errors\n';
+      resp += `5. Check K8s events (if applicable): "Get events for cluster <cluster-name>"\n`;
+
+      return resp;
+    },
+  );
+
+  tool(
+    'get_collector_throughput',
+    'Get throughput metrics for OpenTelemetry Collectors showing accepted and refused spans, metrics, and logs. Use this to understand data processing rates and identify refusal issues at the receiver level.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('1h')
+        .describe('Timeframe to analyze (e.g., "1h", "24h", "7d"). Default: "1h".'),
+      collectorInstanceId: z
+        .string()
+        .optional()
+        .describe('Optional filter for a specific collector instance ID. Use list_collectors to get valid IDs.'),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe, collectorInstanceId }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await getCollectorThroughput(dtClient, timeframe, collectorInstanceId);
+
+      console.error(
+        `DEBUG get_collector_throughput: result=${JSON.stringify(result ? { hasRecords: !!result.records, recordsLength: result.records?.length, firstRecord: result.records?.[0] } : 'null/undefined')}`,
+      );
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `No throughput data found for the last ${timeframe}. ${collectorInstanceId ? `(Collector: ${collectorInstanceId})` : '(All collectors)'}
+
+Possible reasons:
+1. Collectors are not receiving any telemetry data
+2. Receiver metrics are not being exported (check self-monitoring config)
+3. No collectors deployed or active in this timeframe`;
+      }
+
+      const filterInfo = collectorInstanceId ? ` (filtered to: ${collectorInstanceId})` : ' (all collectors)';
+      let resp = `📊 Throughput data for ${result.records.length} collector(s) in the last ${timeframe}${filterInfo}:\n\n`;
+
+      result.records.forEach((item: any) => {
+        const instanceId = item['service.instance.id'] || 'unknown';
+        const serviceName = item['service.name'] || 'unnamed';
+        const acceptedSpans = item['accepted_spans_total']
+          ? Number(item['accepted_spans_total']).toLocaleString()
+          : '0';
+        const acceptedMetrics = item['accepted_metrics_total']
+          ? Number(item['accepted_metrics_total']).toLocaleString()
+          : '0';
+        const acceptedLogs = item['accepted_logs_total'] ? Number(item['accepted_logs_total']).toLocaleString() : '0';
+        const refusedSpans = item['refused_spans_total'] ? Number(item['refused_spans_total']).toLocaleString() : '0';
+        const refusedMetrics = item['refused_metrics_total']
+          ? Number(item['refused_metrics_total']).toLocaleString()
+          : '0';
+        const refusedLogs = item['refused_logs_total'] ? Number(item['refused_logs_total']).toLocaleString() : '0';
+        const refusalRate = item['refusal_rate_pct'] ? Number(item['refusal_rate_pct']).toFixed(2) : '0.00';
+
+        resp += `📊 **${instanceId}** (${serviceName})\n`;
+        resp += `   Accepted: ${acceptedSpans} spans, ${acceptedMetrics} metrics, ${acceptedLogs} logs\n`;
+        resp += `   Refused: ${refusedSpans} spans, ${refusedMetrics} metrics, ${refusedLogs} logs\n`;
+        resp += `   Refusal Rate: ${refusalRate}%\n\n`;
+      });
+
+      resp += '\n**Next Steps:**\n';
+      resp += '1. High refusal rates? Check receiver configuration and backend capacity\n';
+      resp += '2. Compare with dropped data: "Show dropped data for these collectors"\n';
+      resp += '3. Check export failures: "Show export failures for these collectors"\n';
+
+      return resp;
+    },
+  );
+
+  tool(
+    'get_collector_export_failures',
+    'Get export failure metrics for OpenTelemetry Collectors. Shows failed exports to backends (like Dynatrace) including queue failures. Use this to identify backend connectivity or capacity issues.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('1h')
+        .describe('Timeframe to analyze (e.g., "1h", "24h", "7d"). Default: "1h".'),
+      collectorInstanceId: z
+        .string()
+        .optional()
+        .describe('Optional filter for a specific collector instance ID. Use list_collectors to get valid IDs.'),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe, collectorInstanceId }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await getCollectorExportFailures(dtClient, timeframe, collectorInstanceId);
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `✅ No export failures found in the last ${timeframe}. ${collectorInstanceId ? `(Collector: ${collectorInstanceId})` : '(All collectors)'}
+
+Your collectors are successfully exporting all telemetry data to backends!`;
+      }
+
+      const filterInfo = collectorInstanceId ? ` (filtered to: ${collectorInstanceId})` : ' (all collectors)';
+      let resp = `⚠️ Found export failures in the last ${timeframe}${filterInfo}:\n\n`;
+
+      result.records.forEach((item: any) => {
+        const instanceId = item['service.instance.id'] || 'unknown';
+        const serviceName = item['service.name'] || 'unnamed';
+        const exporter = item['exporter'] || 'unknown';
+        const failedSpans = item['failed_spans'] ? Number(item['failed_spans']).toLocaleString() : '0';
+        const failedMetrics = item['failed_metrics'] ? Number(item['failed_metrics']).toLocaleString() : '0';
+        const failedLogs = item['failed_logs'] ? Number(item['failed_logs']).toLocaleString() : '0';
+        const queueFailures = item['queue_failures'] ? Number(item['queue_failures']).toLocaleString() : '0';
+        const totalFailures = item['total_failures'] ? Number(item['total_failures']).toLocaleString() : '0';
+
+        resp += `❌ **${instanceId}** (${serviceName})\n`;
+        resp += `   Exporter: ${exporter}\n`;
+        resp += `   Failed Spans: ${failedSpans}\n`;
+        resp += `   Failed Metrics: ${failedMetrics}\n`;
+        resp += `   Failed Logs: ${failedLogs}\n`;
+        resp += `   Queue Failures: ${queueFailures}\n`;
+        resp += `   Total Failures: ${totalFailures}\n\n`;
+      });
+
+      resp += '\n**Troubleshooting:**\n';
+      resp += '1. Check backend connectivity (network, firewall, DNS)\n';
+      resp += '2. Verify API tokens/credentials are valid\n';
+      resp += '3. Check backend capacity and rate limits\n';
+      resp += '4. Review exporter configuration (timeout, retry settings)\n';
+      resp += '5. High queue failures? Increase queue size or reduce batch size\n';
+      resp += '6. Check collector logs for detailed error messages\n';
+
+      return resp;
+    },
+  );
+
+  tool(
+    'get_collector_health_summary',
+    'Get comprehensive health summary for OpenTelemetry Collectors combining uptime, throughput, drops, and failures. Use this for a quick overview of collector health status across all metrics.',
+    {
+      timeframe: z
+        .string()
+        .optional()
+        .default('1h')
+        .describe('Timeframe to analyze (e.g., "1h", "24h", "7d"). Default: "1h".'),
+      collectorInstanceId: z
+        .string()
+        .optional()
+        .describe('Optional filter for a specific collector instance ID. Use list_collectors to get valid IDs.'),
+    },
+    {
+      readOnlyHint: true,
+    },
+    async ({ timeframe, collectorInstanceId }) => {
+      const dtClient = await createAuthenticatedHttpClient(scopesBase.concat('storage:metrics:read'));
+      const result = await getCollectorHealthSummary(dtClient, timeframe, collectorInstanceId);
+
+      if (!result || !result.records || result.records.length === 0) {
+        return `No health data found for the last ${timeframe}. ${collectorInstanceId ? `(Collector: ${collectorInstanceId})` : '(All collectors)'}
+
+This may indicate no collectors are active or self-monitoring is not configured.`;
+      }
+
+      const filterInfo = collectorInstanceId ? ` (filtered to: ${collectorInstanceId})` : ' (all collectors)';
+      let resp = `🏥 Health Summary for ${result.records.length} collector(s) in the last ${timeframe}${filterInfo}:\n\n`;
+
+      result.records.forEach((item: any) => {
+        const instanceId = item['service.instance.id'] || 'unknown';
+        const serviceName = item['service.name'] || 'unnamed';
+        const uptimeHours = item['uptime_hours'] ? Number(item['uptime_hours']).toFixed(2) : 'unknown';
+        const totalAccepted = item['total_accepted'] ? Number(item['total_accepted']).toLocaleString() : '0';
+        const totalDropped = item['total_dropped'] ? Number(item['total_dropped']).toLocaleString() : '0';
+        const totalFailed = item['total_failed'] ? Number(item['total_failed']).toLocaleString() : '0';
+        const dropRate = item['drop_rate_pct'] ? Number(item['drop_rate_pct']).toFixed(2) : '0.00';
+        const failureRate = item['failure_rate_pct'] ? Number(item['failure_rate_pct']).toFixed(2) : '0.00';
+        const healthStatus = item['health_status'] || 'UNKNOWN';
+
+        const statusEmoji = healthStatus === 'HEALTHY' ? '✅' : healthStatus === 'WARNING' ? '⚠️' : '🔴';
+
+        resp += `${statusEmoji} **${instanceId}** (${serviceName})\n`;
+        resp += `   Status: ${healthStatus}\n`;
+        resp += `   Uptime: ${uptimeHours} hours\n`;
+        resp += `   Accepted: ${totalAccepted} signals\n`;
+        resp += `   Dropped: ${totalDropped} signals (${dropRate}%)\n`;
+        resp += `   Failed Exports: ${totalFailed} signals (${failureRate}%)\n\n`;
+      });
+
+      resp += '\n**Health Status:**\n';
+      resp += '- ✅ HEALTHY: No drops or failures\n';
+      resp += '- ⚠️ WARNING: Drop/failure rate < 1%\n';
+      resp += '- 🔴 CRITICAL: Drop/failure rate >= 1%\n\n';
+
+      resp += '**Recommended Actions:**\n';
+      resp += '1. For WARNING/CRITICAL status: Investigate root causes\n';
+      resp += '2. Check detailed metrics: throughput, drops, and export failures\n';
+      resp += '3. Review collector logs and configuration\n';
+      resp += '4. Monitor trends over longer timeframes\n';
+
+      return resp;
     },
   );
 
